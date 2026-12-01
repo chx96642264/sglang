@@ -108,6 +108,14 @@ from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
 
+_XFER_PROBE = os.getenv("ENABLE_XFER_PROBE", "0") == "1"
+_XFER_PROBE_GATE = os.getenv("XFER_PROBE_GATE", "/tmp/enable_xfer_probe")
+
+
+def _xfer_probe_on() -> bool:
+    """Env arms the probe; the marker file turns it on for a bench window."""
+    return _XFER_PROBE and os.path.exists(_XFER_PROBE_GATE)
+
 _REPLICATED_STATE_TYPES = frozenset(
     {
         StateType.QSA_PENDING,
@@ -950,6 +958,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Write `copies` to a decode peer through the transport; 0 on success."""
         if not any(len(c.ranges) for c in copies):
             return 0
+        probe_on = _xfer_probe_on()
+        if probe_on:
+            probe_t0 = time.perf_counter()
+            try:
+                probe_ranges = sum(len(c.ranges) for c in copies)
+                probe_bytes = int(sum(int(c.ranges[:, 2].sum()) for c in copies))
+            except Exception:
+                probe_ranges = probe_bytes = -1
         result = self.transport.status_all(
             self.transport.write_all(self._peers[mooncake_session_id].remote, copies)
         )
@@ -960,7 +976,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 result.status.name,
                 result.reason,
             )
+            if probe_on:
+                logger.info(
+                    "XFER_PROBE rank=%d tid=%d session=%s copies=%d ranges=%d "
+                    "bytes=%d cost_ms=%.1f ret=-1",
+                    get_parallel().tp_rank,
+                    threading.get_ident(),
+                    mooncake_session_id[:8],
+                    len(copies),
+                    probe_ranges,
+                    probe_bytes,
+                    (time.perf_counter() - probe_t0) * 1000.0,
+                )
             return -1
+        if probe_on:
+            logger.info(
+                "XFER_PROBE rank=%d tid=%d session=%s copies=%d ranges=%d "
+                "bytes=%d cost_ms=%.1f ret=0",
+                get_parallel().tp_rank,
+                threading.get_ident(),
+                mooncake_session_id[:8],
+                len(copies),
+                probe_ranges,
+                probe_bytes,
+                (time.perf_counter() - probe_t0) * 1000.0,
+            )
         return 0
 
     def _state_stride_mismatch(
@@ -1714,7 +1754,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                 host_backed_kv_count = len(dst_kv_ptrs) - num_draft_entries
             dst_device_entries = set(range(host_backed_kv_count, len(dst_kv_ptrs)))
-        return self._send_kvcache_generic(
+        generic_probe_on = _xfer_probe_on()
+        if generic_probe_on:
+            generic_t0 = time.perf_counter()
+        ret = self._send_kvcache_generic(
             mooncake_session_id=mooncake_session_id,
             item_lens=self.kv_args.kv_item_lens,
             prefill_data_indices=prefill_kv_indices,
@@ -1728,6 +1771,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[mooncake_session_id].keys.kv,
         )
+        if generic_probe_on:
+            logger.info(
+                "XFER_GENERIC rank=%d tid=%d session=%s idx=%d layers=%s "
+                "item_lens=%d cost_ms=%.1f ret=%d",
+                get_parallel().tp_rank,
+                threading.get_ident(),
+                mooncake_session_id[:8],
+                len(prefill_kv_indices),
+                list(self.kv_args.kv_layer_ids or []),
+                int(sum(self.kv_args.kv_item_lens or [])),
+                (time.perf_counter() - generic_t0) * 1000.0,
+                ret,
+            )
+        return ret
 
     def _dsa_index_k_dcp_copies(
         self,
@@ -2849,6 +2906,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         or rc
                     )
             elif st == StateType.DSA_TAIL:
+                # The kpool tail is replicated on every prefill rank under
+                # cache layer split, and every decode attention-TP rank needs
+                # a full copy. _is_request_peer already pairs this rank with
+                # one decode rank, so elect one writer per pair: otherwise all
+                # 16 prefill ranks write the same rows.
+                if (
+                    target_rank_registration_info is not None
+                    and get_parallel().enable_dsa_cache_layer_split
+                    and self.state_tp_size
+                    > target_rank_registration_info.dst_attn_tp_size
+                    and self.kv_args.engine_rank
+                    % (
+                        self.state_tp_size
+                        // target_rank_registration_info.dst_attn_tp_size
+                    )
+                    != 0
+                ):
+                    continue
                 rc = (
                     self._send_slot_state(
                         req,
@@ -3363,6 +3438,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
+            _probe_on = False
+            _probe_t_deq = _probe_t_wait = _probe_t_idx = 0.0
             try:
                 kv_chunk = queue.get()
                 # teardown() pushes a None sentinel to unblock get() and stop
@@ -3370,6 +3447,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                _probe_on = _xfer_probe_on()
+                if _probe_on:
+                    _probe_t_deq = time.perf_counter()
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
@@ -3397,9 +3477,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     ):
                         kv_chunk.wait_event.synchronize()
                     kv_chunk.wait_event = None
+                if _probe_on:
+                    _probe_t_wait = time.perf_counter()
                 if kv_chunk.indices_event is not None:
                     kv_chunk.indices_event.synchronize()
                     kv_chunk.indices_event = None
+                if _probe_on:
+                    _probe_t_idx = time.perf_counter()
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
 
@@ -3431,6 +3515,33 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 reqs_to_be_processed = list(
                     self.transfer_infos.get(kv_chunk.room, {}).values()
                 )
+                if _xfer_probe_on():
+                    try:
+                        _peer_sessions = [
+                            r.mooncake_session_id for r in reqs_to_be_processed
+                        ]
+                        _peer_dummy = sum(
+                            1
+                            for r in reqs_to_be_processed
+                            if getattr(r, "is_dummy", False)
+                        )
+                        _ratios = (
+                            getattr(self.kv_args, "mla_compression_ratios", None) or []
+                        )
+                        _host_backed = sum(1 for r in _ratios if r == 4)
+                    except Exception:
+                        _peer_sessions, _peer_dummy, _host_backed = [], -1, -1
+                    logger.info(
+                        "XFER_PEERS rank=%d room=%s peers=%d dummy=%d host_backed=%d "
+                        "last=%d sessions=%s",
+                        get_parallel().tp_rank,
+                        kv_chunk.room,
+                        len(reqs_to_be_processed),
+                        _peer_dummy,
+                        _host_backed,
+                        int(getattr(kv_chunk, "last_chunk", -1)),
+                        _peer_sessions,
+                    )
                 polls = []
                 dst_ranks_infos = []
                 # When staging transfer is not yet ready (watermark/allocation pending),
@@ -3658,10 +3769,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             break
 
                         if kv_chunk.is_last_chunk:
+                            state_peer_only = (
+                                self.kv_shard_state_peer_only
+                                or get_parallel().enable_dsa_cache_layer_split
+                            )
                             is_request_peer = (
-                                not self.kv_shard_state_peer_only
+                                not state_peer_only
                                 or self._is_request_peer(
-                                    target_rank_registration_info.dst_tp_rank
+                                    target_rank_registration_info.dst_tp_rank,
+                                    target_rank_registration_info.dst_attn_tp_size,
                                 )
                             )
                             if (
@@ -3761,6 +3877,33 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
                         thread_finish_flag=True,
                     )
+
+                if _probe_on:
+                    _probe_now = time.perf_counter()
+                    _probe_total_ms = (_probe_now - _probe_t_deq) * 1000.0
+                    if _probe_total_ms > 1000.0:
+                        logger.warning(
+                            "XFER_SLOW rank=%d room=%s wait_event_ms=%.1f "
+                            "indices_event_ms=%.1f send_ms=%.1f total_ms=%.1f",
+                            self.attn_tp_rank,
+                            kv_chunk.room,
+                            (
+                                (_probe_t_wait - _probe_t_deq) * 1000.0
+                                if _probe_t_wait
+                                else -1.0
+                            ),
+                            (
+                                (_probe_t_idx - _probe_t_wait) * 1000.0
+                                if _probe_t_idx and _probe_t_wait
+                                else -1.0
+                            ),
+                            (
+                                (_probe_now - _probe_t_idx) * 1000.0
+                                if _probe_t_idx
+                                else -1.0
+                            ),
+                            _probe_total_ms,
+                        )
 
                 if staging_deferred:
                     continue

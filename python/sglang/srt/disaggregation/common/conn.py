@@ -658,7 +658,9 @@ class CommonKVManager(BaseKVManager):
     # The three helpers below hold under ``kv_shard_state_peer_only`` only;
     # callers check that flag first, so unsharded transfers read nothing new.
 
-    def _is_request_peer(self, dst_tp_rank: int) -> bool:
+    def _is_request_peer(
+        self, dst_tp_rank: int, dst_attn_tp_size: Optional[int] = None
+    ) -> bool:
         """Whether this prefill rank sends the per-request state and aux to
         decode global TP rank ``dst_tp_rank``.
 
@@ -672,8 +674,25 @@ class CommonKVManager(BaseKVManager):
         the ranks pair one to one within each decode attention-DP group.
         Decode registers its global TP rank, so reduce it by the validated
         attention-TP width before matching the GDN head shard.
+
+        Cache layer split is the exception: the KV pages go to every decode
+        rank because each prefill rank owns a different layer, but the linear
+        attention state is still head-sharded over the whole prefill TP group.
+        It must reach only the decode rank whose attention-TP slice covers this
+        shard, or several writers race for the same slice of the decode buffer.
         """
-        return dst_tp_rank % self.state_tp_size == self.kv_args.engine_rank
+        if dst_attn_tp_size is None or dst_attn_tp_size == self.state_tp_size:
+            return dst_tp_rank % self.state_tp_size == self.kv_args.engine_rank
+        if self.state_tp_size < dst_attn_tp_size:
+            # Scatter: this rank feeds several decode ranks, each a different
+            # head slice, so all of them are peers.
+            return True
+        # Decode attention-TP rank t covers prefill shards [t*W, (t+1)*W).
+        writers_per_decode = self.state_tp_size // dst_attn_tp_size
+        return (
+            dst_tp_rank % dst_attn_tp_size
+            == self.kv_args.engine_rank // writers_per_decode
+        )
 
     def _kv_shard_peer_mismatch(self, dst_attn_tp_size: int) -> Optional[str]:
         """Why a decode peer cannot pair with this prefill, if it cannot. Every
@@ -1749,10 +1768,15 @@ class CommonKVManager(BaseKVManager):
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
         # TP rank mapping
-        if info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
+        layer_split = getattr(info, "enable_dsa_cache_layer_split", False)
+        if info.attn_cp_size == 1 and (info.enable_kv_cache_sharding or layer_split):
             # KV pages striped over the registered TP ranks (MLA attn-TP, or CP-TP
             # group sharing's CP ranks): pull from all (None marks every real sender).
-            assert self.attn_tp_size == info.attn_tp_size, (
+            # Cache layer split also stripes the *layers* over those ranks: under
+            # CP-TP group sharing the prefill registers its CP ranks as attn-TP
+            # ranks with attn_cp_size == 1, so each one owns a disjoint layer
+            # subset and a decode rank must pull from every one of them.
+            assert layer_split or self.attn_tp_size == info.attn_tp_size, (
                 "KV cache sharding requires equal prefill/decode attn TP "
                 f"sizes, got prefill={info.attn_tp_size} decode={self.attn_tp_size}"
             )

@@ -1,5 +1,7 @@
 import concurrent.futures
 import logging
+import os
+import time
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -22,6 +24,10 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
 
 logger = logging.getLogger(__name__)
+
+# Opt-in probe for the PD KV transfer (shared with the layer-split pool probe).
+# Enable with SGLANG_LAYER_SPLIT_PROFILE=1; one line per transport write.
+_PROFILE = os.getenv("SGLANG_LAYER_SPLIT_PROFILE", "0") == "1"
 
 
 _DSV4_KVCACHE_STATE_TYPES = (StateType.DSV4_C128,)
@@ -242,6 +248,57 @@ class AscendKVManager(MooncakeKVManager):
         return src_kv_ptrs, sliced_dst_kv_ptrs, layers_current_pp_stage
 
     def send_kvcache(
+        self,
+        mooncake_session_id: str,
+        prefill_kv_indices: npt.NDArray[np.int32],
+        dst_kv_ptrs: list[int],
+        dst_kv_indices: npt.NDArray[np.int32],
+        executor: concurrent.futures.ThreadPoolExecutor,
+        dst_layer_ids: Optional[List[int]] = None,
+        dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        dst_kv_item_len: Optional[int] = None,
+        dst_attn_tp_size: Optional[int] = None,
+        dst_num_draft_entries: Optional[int] = None,
+    ):
+        if not _PROFILE:
+            return self._send_kvcache_impl(
+                mooncake_session_id,
+                prefill_kv_indices,
+                dst_kv_ptrs,
+                dst_kv_indices,
+                executor,
+                dst_layer_ids=dst_layer_ids,
+                dst_device_kv_indices=dst_device_kv_indices,
+                dst_kv_item_len=dst_kv_item_len,
+                dst_attn_tp_size=dst_attn_tp_size,
+                dst_num_draft_entries=dst_num_draft_entries,
+            )
+        _t0 = time.perf_counter()
+        status = self._send_kvcache_impl(
+            mooncake_session_id,
+            prefill_kv_indices,
+            dst_kv_ptrs,
+            dst_kv_indices,
+            executor,
+            dst_layer_ids=dst_layer_ids,
+            dst_device_kv_indices=dst_device_kv_indices,
+            dst_kv_item_len=dst_kv_item_len,
+            dst_attn_tp_size=dst_attn_tp_size,
+            dst_num_draft_entries=dst_num_draft_entries,
+        )
+        logger.info(
+            "PD_SEND_PROBE session=%s rows=%d src_layers=%d dst_layers=%d "
+            "status=%s took_ms=%.1f",
+            mooncake_session_id,
+            len(prefill_kv_indices),
+            len(self.kv_args.kv_item_lens),
+            len(dst_kv_ptrs),
+            status,
+            (time.perf_counter() - _t0) * 1000.0,
+        )
+        return status
+
+    def _send_kvcache_impl(
         self,
         mooncake_session_id: str,
         prefill_kv_indices: npt.NDArray[np.int32],

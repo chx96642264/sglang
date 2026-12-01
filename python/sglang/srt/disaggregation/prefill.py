@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from array import array
 from collections import deque
@@ -128,6 +129,16 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
 logger = logging.getLogger(__name__)
+
+# Opt-in probe for the layer-split PD send path (SGLANG_LAYER_SPLIT_PROFILE=1).
+_PROFILE = os.getenv("SGLANG_LAYER_SPLIT_PROFILE", "0") == "1"
+_XFER_PROBE = os.getenv("ENABLE_XFER_PROBE", "0") == "1"
+_XFER_PROBE_GATE = os.getenv("XFER_PROBE_GATE", "/tmp/enable_xfer_probe")
+
+
+def _xfer_probe_on() -> bool:
+    """Env arms the probe; the marker file turns it on for a bench window."""
+    return _XFER_PROBE and os.path.exists(_XFER_PROBE_GATE)
 
 # TP=1 yield between polls of a pending result. An initial heuristic rather
 # than a tuned value: long enough that the bootstrap, transfer and cache
@@ -452,6 +463,20 @@ class PrefillBootstrapQueue:
             num_hidden_layers=self.scheduler.model_config.num_hidden_layers,
             storage=storage,
         )
+        if _PROFILE:
+            logger.info(
+                "KV_XFER_PLAN tp=%d shard=%s/%s layers=[%s,%s) entries=%d "
+                "bytes=%d layer_ids=%d draft_entries=%d",
+                self.tp_rank,
+                layer_shard_rank,
+                layer_shard_size,
+                kv_args.prefill_start_layer,
+                kv_args.prefill_end_layer,
+                len(kv_data_ptrs),
+                int(sum(kv_data_lens)),
+                len(kv_args.kv_layer_ids),
+                num_draft_entries,
+            )
         if not self.is_mla_backend:
             kv_args.kv_head_num = self.token_to_kv_pool.head_num
             kv_args.total_kv_head_num = (
@@ -1029,10 +1054,187 @@ class SchedulerDisaggregationPrefillMixin:
         batch_result = None
         war_barrier_pending = False
 
+        # Cold NPU profiling (pattern from sgl-project/sglang#15876):
+        # ENABLE_PROFILING=1 auto-starts a torch_npu profiler at batch
+        # boundaries instead of a mid-run /start_profile API call. Every rank
+        # records by default; each one dumps into its own rank_<global_rank>
+        # subdirectory so the tensorboard trace handlers never collide.
+        # Hot profiling has been observed to freeze the device (all ranks
+        # spin forever inside deep_ep dispatch's host wait with no device
+        # progress); the cold path avoids mid-flight profiler state changes and
+        # any cross-rank profiler coupling.
+        #
+        # Env knobs:
+        #   ENABLE_PROFILING=1     enable (default off)
+        #   PROFILING_RANKS        "all" (default) or comma-separated TP ranks
+        #   PROFILING_STAGE        "prefill" (default) or "decode"
+        #   PROFILING_BS           min number of reqs in the batch (default 1)
+        #   PROFILING_ACTIVE       steps recorded from the first batch (default
+        #                          16); recording starts immediately so a
+        #                          single-concurrency run (a few chunked-prefill
+        #                          batches) is still captured
+        #   PROFILING_STEP         optional hard cap on profiled batches
+        #                          (default 0 = stop when the queue drains)
+        #   PROFILING_IDLE_TIMEOUT seconds of "no work left" before stopping
+        #                          (default 5); avoids stopping in the short
+        #                          gap between the benchmark warmup and the
+        #                          measured run
+        #   PROFILING_PATH         output dir (default /home/jxx/prof/cold_pp)
+        import os
+
+        # Rank selection: "all" profiles every rank; otherwise a comma-separated
+        # TP rank list. Multi-rank runs get a per-rank output directory because
+        # a shared PROFILING_PATH would make the trace handlers overwrite peers.
+        _prof_ranks_env = os.getenv("PROFILING_RANKS", "all").strip().lower()
+        _prof_rank_ids = None
+        if _prof_ranks_env not in ("", "all"):
+            _prof_rank_ids = {
+                int(r) for r in _prof_ranks_env.split(",") if r.strip().isdigit()
+            }
+        self._cold_profiling = os.getenv("ENABLE_PROFILING", "0") == "1" and (
+            _prof_rank_ids is None or get_parallel().tp_rank in _prof_rank_ids
+        )
+        _cold_prof_path = os.getenv("PROFILING_PATH", "/home/jxx/prof/split_on_noaiv")
+        if _prof_rank_ids is None or len(_prof_rank_ids) > 1:
+            _cold_prof_path = os.path.join(
+                _cold_prof_path, f"rank_{get_parallel().tp_rank}"
+            )
+        self._cold_prof = None
+        self._cold_prof_cnt = 0
+        self._cold_prof_bs = int(os.getenv("PROFILING_BS", "1"))
+        self._cold_prof_stage = os.getenv("PROFILING_STAGE", "prefill")
+        self._cold_prof_last_stage_ok = False
+        # Record from the first extend batch (no skip/wait/warmup window) and
+        # drain the schedule when the workload goes idle, so a stop never
+        # happens mid-RECORD and a single-concurrency run can still be dumped.
+        self._cold_prof_active = max(1, int(os.getenv("PROFILING_ACTIVE", "16")))
+        # +1 guard step: makes sure the schedule has left RECORD before stop().
+        self._cold_prof_total_steps = self._cold_prof_active + 1
+        self._cold_prof_stepped = 0
+        self._cold_prof_idle_since = None
+        self._cold_prof_idle_timeout = float(
+            os.getenv("PROFILING_IDLE_TIMEOUT", "5")
+        )
+        # Optional cap on profiled batches; 0 means "until the queue drains".
+        self._cold_prof_step = int(os.getenv("PROFILING_STEP", "0"))
+        self._cold_prof_started = False
+        if self._cold_profiling:
+            import torch_npu
+
+            experimental_config = torch_npu.profiler._ExperimentalConfig(
+                aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+                profiler_level=torch_npu.profiler.ProfilerLevel.Level2,
+                l2_cache=False,
+                data_simplification=False,
+            )
+            self._cold_prof = torch_npu.profiler.profile(
+                activities=[
+                    torch_npu.profiler.ProfilerActivity.CPU,
+                    torch_npu.profiler.ProfilerActivity.NPU,
+                ],
+                on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
+                    _cold_prof_path
+                ),
+                schedule=torch_npu.profiler.schedule(
+                    wait=0,
+                    warmup=0,
+                    active=self._cold_prof_active,
+                    repeat=1,
+                    skip_first=0,
+                ),
+                record_shapes=True,
+                profile_memory=True,
+                with_stack=False,
+                with_flops=False,
+                with_modules=False,
+                experimental_config=experimental_config,
+            )
+            logger.info(
+                "Cold NPU profiling enabled: rank=%d stage=%s bs>=%d active=%d "
+                "cap=%d path=%s",
+                get_parallel().tp_rank,
+                self._cold_prof_stage,
+                self._cold_prof_bs,
+                self._cold_prof_active,
+                self._cold_prof_step,
+                _cold_prof_path,
+            )
+
+        xfer_idle_since = 0.0
+        xfer_idle_last_log = 0.0
+        if _XFER_PROBE or os.path.exists(_XFER_PROBE_GATE):
+            logger.info(
+                "XFER probe state: env=%s gate=%s gate_exists=%s enabled=%s",
+                _XFER_PROBE,
+                _XFER_PROBE_GATE,
+                os.path.exists(_XFER_PROBE_GATE),
+                _xfer_probe_on(),
+            )
+
         while True:
             if self.gracefully_exit:
+                # Export a started profiling session before leaving the loop.
+                self._cold_profiling_finish("shutdown")
                 break
             self.increment_scheduler_iterations()
+
+            # Probe the idle/stall state from the top of the loop: the
+            # result-wait and transfer-wait paths below `continue` before the
+            # batch-creation block, so a probe placed there never fires during
+            # the very stall we care about.
+            if _xfer_probe_on():
+                pending = (
+                    len(self.waiting_queue)
+                    + len(self.result_queue)
+                    + len(self.disagg_prefill_transfer_queue)
+                    + (len(self.running_batch.reqs) if self.running_batch else 0)
+                    + (1 if self.chunked_req is not None else 0)
+                )
+                now = time.perf_counter()
+                if pending:
+                    if xfer_idle_since == 0.0:
+                        xfer_idle_since = now
+                        xfer_idle_last_log = now
+                    elif now - xfer_idle_last_log >= 0.5:
+                        # Sender-side state: the transfer queue drains only when
+                        # poll() reports Success, which is held while the worker
+                        # still has chunks outstanding (_staging_outstanding).
+                        state = ""
+                        if self.disagg_prefill_transfer_queue:
+                            parts = []
+                            for r in self.disagg_prefill_transfer_queue:
+                                sender = getattr(r, "disagg_kv_sender", None)
+                                mgr = getattr(sender, "kv_mgr", None)
+                                room = getattr(sender, "bootstrap_room", None)
+                                if mgr is None or room is None:
+                                    parts.append("na")
+                                    continue
+                                st = getattr(mgr, "request_status", {}).get(room)
+                                hold = getattr(mgr, "_staging_outstanding", {}).get(
+                                    room, 0
+                                )
+                                parts.append(
+                                    "%s/hold=%s" % (getattr(st, "name", st), hold)
+                                )
+                            state = " state=" + ",".join(parts)
+                        logger.info(
+                            "STALL_PROBE rank=%d pending_ms=%.0f waiting=%d "
+                            "running=%d result_q=%d xfer_q=%d chunked=%d "
+                            "waiting_result=%d%s",
+                            get_parallel().tp_rank,
+                            (now - xfer_idle_since) * 1000.0,
+                            len(self.waiting_queue),
+                            len(self.running_batch.reqs) if self.running_batch else 0,
+                            len(self.result_queue),
+                            len(self.disagg_prefill_transfer_queue),
+                            1 if self.chunked_req is not None else 0,
+                            1 if waiting_for_batch_result else 0,
+                            state,
+                        )
+                        xfer_idle_last_log = now
+                else:
+                    xfer_idle_since = 0.0
+                    xfer_idle_last_log = 0.0
 
             # A result wait takes new work only with continuous input polling.
             should_ingest_requests = (
@@ -1090,7 +1292,9 @@ class SchedulerDisaggregationPrefillMixin:
                 if batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
+                    self._cold_profiling_before_launch(batch)
                     batch_result = self.run_batch(batch)
+                    self._cold_profiling_after_launch()
                     if self._war_barrier_is_coarse():
                         # Defer a whole-forward barrier past result processing: it and
                         # the transfer queue mutate no request in this forward (a
@@ -1146,6 +1350,8 @@ class SchedulerDisaggregationPrefillMixin:
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
+                # Single-shot profiling: dump once the workload is drained.
+                self._cold_profiling_maybe_stop_idle()
 
             self.process_disagg_prefill_transfer_queue()
 
@@ -1567,6 +1773,43 @@ class SchedulerDisaggregationPrefillMixin:
         for req in done_reqs:
             req.time_stats.set_completion_time()
 
+        if os.getenv("SGLANG_DISAGG_TIMELINE", "0") == "1" and (
+            get_parallel().tp_rank == 0
+        ):
+            # End-to-end prefill timeline in ms. A segment is -1 when either
+            # endpoint was never stamped, so a missing stage is visible.
+            # Forward stamps only the first chunk, so "prefill" is the whole
+            # chunked prefill, not one forward.
+            def _seg(a: float, b: float) -> float:
+                return (b - a) * 1000.0 if a > 0.0 and b > 0.0 else -1.0
+
+            for req in done_reqs:
+                ts = req.time_stats
+                logger.info(
+                    "DISAGG_TIMELINE rid=%s bootstrap=%.1f sched=%.1f "
+                    "prefill=%.1f to_xfer_q=%.1f xfer=%.1f tail=%.1f total=%.1f",
+                    req.rid,
+                    _seg(
+                        ts.prefill_bootstrap_queue_entry_time,
+                        ts.wait_queue_entry_time,
+                    ),
+                    _seg(ts.wait_queue_entry_time, ts.forward_entry_time),
+                    _seg(ts.forward_entry_time, ts.prefill_finished_time),
+                    _seg(
+                        ts.prefill_finished_time,
+                        ts.prefill_transfer_queue_entry_time,
+                    ),
+                    _seg(
+                        ts.prefill_transfer_queue_entry_time,
+                        ts.prefill_kv_transfer_finish_time,
+                    ),
+                    _seg(ts.prefill_kv_transfer_finish_time, ts.completion_time),
+                    _seg(
+                        ts.prefill_bootstrap_queue_entry_time,
+                        ts.completion_time,
+                    ),
+                )
+
         for req in done_reqs:
             if isinstance(req.finished_reason, FINISH_ABORT):
                 continue
@@ -1816,7 +2059,35 @@ class SchedulerDisaggregationPrefillMixin:
                 digest = computer.compute(page_indices_gpu, state_indices)
                 signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
             self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
+        if _PROFILE:
+            _send_t0 = time.perf_counter()
+        chunk_probe_on = _xfer_probe_on()
+        if chunk_probe_on:
+            _chunk_t0 = time.perf_counter()
+            _chunk_start = req.start_send_idx
+            _chunk_extend_end = req.extend_end
+            _chunk_prefix = req.disagg_decode_prefix_len
         self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
+        if _PROFILE:
+            logger.info(
+                "PD_SEND_PROBE kind=chunk rid=%s last=%s end_idx=%s took_ms=%.1f",
+                req.rid,
+                last_chunk,
+                end_idx,
+                (time.perf_counter() - _send_t0) * 1000.0,
+            )
+        if chunk_probe_on:
+            logger.info(
+                "XFER_CHUNK rank=%d rid=%s last=%s start=%s extend_end=%s "
+                "prefix=%s cost_ms=%.1f",
+                get_parallel().tp_rank,
+                req.rid,
+                last_chunk,
+                _chunk_start,
+                _chunk_extend_end,
+                _chunk_prefix,
+                (time.perf_counter() - _chunk_t0) * 1000.0,
+            )
 
     def _send_kv_chunk(
         self: Scheduler,

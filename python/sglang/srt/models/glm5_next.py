@@ -1,5 +1,7 @@
 import logging
 import math
+import os
+import time
 from array import array
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple, Union
@@ -26,6 +28,9 @@ from sglang.srt.eplb.expert_distribution import (
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention import vision_utils
+from sglang.srt.layers.attention.dsa.utils import (
+    maybe_prefetch_next_glm5_full_attention_kv,
+)
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
@@ -142,6 +147,10 @@ if _use_aiter_gfx95:
     )
 
 logger = logging.getLogger(__name__)
+
+# Opt-in wall-clock probe for the prefill forward (see the layer-split pool
+# probe). Enable with SGLANG_LAYER_SPLIT_PROFILE=1.
+_SPLIT_PROFILE = os.getenv("SGLANG_LAYER_SPLIT_PROFILE", "0") == "1"
 
 # Matches deepseek_v4_mhc.MHC_POST_MULT_VALUE; the fused and unfused boundaries
 # must agree on it.
@@ -783,6 +792,9 @@ class Glm5NextDecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_nextn = is_nextn
         self.is_linear_attn = config.is_kda_layer(layer_id)
+        # DSA layer-split KV prefetch: global id of the next local
+        # full-attention layer, wired by the model after make_pp_layers.
+        self.next_full_attention_layer_id: Optional[int] = None
 
         if self.is_linear_attn:
             self.self_attn = Glm5NextLinearAttention(
@@ -1108,6 +1120,14 @@ class Glm5NextDecoderLayer(nn.Module):
 
     def _run_attn(self, **kwargs):
         output = self.self_attn(**kwargs)
+        # Kick the next full-attention layer's owner-broadcast one layer ahead
+        # so it overlaps with this layer's compute instead of landing on the
+        # read path. No-op unless DSA prefill-CP runs on a layer-sharded pool.
+        forward_batch = kwargs.get("forward_batch")
+        if forward_batch is not None:
+            maybe_prefetch_next_glm5_full_attention_kv(
+                forward_batch, self.next_full_attention_layer_id
+            )
         if isinstance(output, tuple):
             return output
         return output, None
@@ -1202,6 +1222,19 @@ class Glm5NextModel(nn.Module):
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
         )
+        # Layer split: each full-attention layer prefetches the next one's KV a
+        # layer ahead (the KDA layers in between never touch the DSA pool).
+        local_full_layers = [
+            i
+            for i in config.full_attention_layer_ids
+            if self.start_layer <= i < self.end_layer
+        ]
+        for layer_id, next_layer_id in zip(local_full_layers, local_full_layers[1:]):
+            self.layers[layer_id].next_full_attention_layer_id = next_layer_id
+        if local_full_layers and self.start_layer < local_full_layers[0]:
+            self.layers[self.start_layer].next_full_attention_layer_id = (
+                local_full_layers[0]
+            )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -1277,6 +1310,7 @@ class Glm5NextModel(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
         total_num_layers = self.end_layer - self.start_layer
+        _fw_t0 = time.perf_counter() if _SPLIT_PROFILE else 0.0
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)
@@ -1369,6 +1403,22 @@ class Glm5NextModel(nn.Module):
                 zero_allocator=zero_allocator,
             )
 
+        if _SPLIT_PROFILE:
+            if is_npu():
+                from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
+                    flush_split_probe,
+                )
+
+                flush_split_probe()
+            logger.info(
+                "GLM_SPLIT_FORWARD mode=%s bs=%d q_tokens=%d layers=%d took_ms=%.1f",
+                forward_batch.forward_mode,
+                forward_batch.batch_size,
+                positions.shape[0],
+                total_num_layers,
+                (time.perf_counter() - _fw_t0) * 1000.0,
+            )
+
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         else:
@@ -1417,6 +1467,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
         cls, quant_config: Optional[QuantizationConfig]
     ) -> None:
         if quant_config is None or quant_config.get_name() != "modelslim":
+            return
+        # ModelSlimConfig.apply_weight_name_mapper keeps the checkpoint keys and
+        # adds the runtime ones, so a description with ``forget_gate`` names
+        # already carries ``<prefix>.f_a_proj.weight`` once the mapper drops
+        # ``.forget_gate.``. Registering the checkpoint name as a packed
+        # component as well would describe one tensor as both a whole and a
+        # split layout, which ModelSlim rejects as ambiguous.
+        if any(
+            isinstance(name, str)
+            and name.endswith(".f_a_proj.weight")
+            and ".forget_gate." not in name
+            for name in quant_config.quant_description
+        ):
             return
         quant_config.update_packed_modules_mapping(
             {
